@@ -41,59 +41,84 @@ class modrinth_api{
      * @return mixed The decoded JSON, or false if the request failed.
      */
     public static function apiPost(string $uri, array $body):mixed{
+        $response = self::request($uri, $body);
+        return $response['code'] >= 200 && $response['code'] < 300 && is_array($response['json']) ? $response['json'] : false;
+    }
+    /**
+     * Asks the Modrinth API, saying why in the log if it didn't work.
+     *
+     * @param array|null $body JSON to send with a POST, or null for a GET.
+     * @return array ['code' => the HTTP status (0 if Modrinth couldn't be reached), 'json' => the decoded answer, or null].
+     */
+    private static function request(string $uri, ?array $body=null):array{
         $apiUrl = settings::read('apiUrl');
         if(!is_string($apiUrl) || $apiUrl === ''){
             mklog(2, "Failed to read apiUrl setting");
-            return false;
+            return ['code' => 0, 'json' => null];
         }
         $url = rtrim($apiUrl, '/') . '/' . ltrim($uri, '/');
         $curl = curl_init();
-        curl_setopt_array($curl, [
+        $options = [
             CURLOPT_URL => $url,
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($body),
-            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_FAILONERROR => true,
             CURLOPT_CONNECTTIMEOUT => 10,
             CURLOPT_TIMEOUT => 60,
             CURLOPT_USERAGENT => method_exists('downloader', 'userAgent') ? downloader::userAgent() : "PHP-CLI modrinth_api"
-        ]);
-        $response = curl_exec($curl);
-        if(!is_string($response)){
-            mklog(2, "Failed to send to " . $url . ": " . curl_error($curl));
-            curl_close($curl);
-            return false;
+        ];
+        if($body !== null){
+            $options[CURLOPT_POST] = true;
+            $options[CURLOPT_POSTFIELDS] = json_encode($body);
+            $options[CURLOPT_HTTPHEADER] = ['Content-Type: application/json', 'Expect:'];
         }
-        curl_close($curl);
-        $json = json_decode($response, true);
-        return is_array($json) ? $json : false;
+        curl_setopt_array($curl, $options);
+        $answer = curl_exec($curl);
+        $code = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+        if(!is_string($answer)){
+            mklog(2, "Failed to reach " . $url . ": " . curl_error($curl));
+            return ['code' => 0, 'json' => null];
+        }
+        $json = json_decode($answer, true);
+        // Not found is an answer too (e.g. a file that isn't on Modrinth), anything else is logged.
+        if(($code < 200 || $code >= 300) && $code !== 404){
+            $why = is_array($json) && is_string($json['description'] ?? null) ? $json['description'] : substr(trim(strip_tags($answer)), 0, 200);
+            mklog(2, "Modrinth answered " . $code . " to " . ($body !== null ? "POST " : "") . $url . ($why !== "" ? ": " . $why : ""));
+        }
+        return ['code' => $code, 'json' => $json];
     }
     /**
      * Finds the Modrinth versions files are from, by their hashes, e.g. to find out what a mod added by hand is.
+     * All at once, or one at a time if Modrinth won't do them all at once.
      *
      * @param array $hashes The files' hashes.
      * @param string $algorithm sha1 or sha512.
      * @return array|false Hash => Modrinth's version object, only for the files that are on Modrinth, or false if Modrinth couldn't be asked.
      */
     public static function versionsFromHashes(array $hashes, string $algorithm="sha1"):array|false{
-        $hashes = array_values(array_unique(array_filter($hashes, fn($hash) => is_string($hash) && preg_match('/^[0-9a-f]+$/', $hash) === 1)));
-        if($hashes === []){
-            return [];
-        }
+        $hashes = self::validHashes($hashes);
         $found = [];
         foreach(array_chunk($hashes, 500) as $chunk){
             $json = self::apiPost('version_files', ['hashes' => $chunk, 'algorithm' => $algorithm]);
-            if(!is_array($json)){
-                return false;
+            if(is_array($json)){
+                $found += $json;
+                continue;
             }
-            $found += $json;
+            foreach($chunk as $hash){
+                $response = self::request('version_file/' . $hash . '?algorithm=' . rawurlencode($algorithm));
+                if($response['code'] === 404){
+                    continue;
+                }
+                if($response['code'] !== 200 || !is_array($response['json'])){
+                    return false;
+                }
+                $found[$hash] = $response['json'];
+            }
         }
         return $found;
     }
     /**
      * Finds the newest version of the projects files are from, for a loader and Minecraft version.
+     * All at once, or one at a time if Modrinth won't do them all at once.
      *
      * @param array $hashes The files' hashes.
      * @param array $loaders The loaders the versions must work with, e.g. ["neoforge"].
@@ -103,25 +128,30 @@ class modrinth_api{
      * @return array|false Hash => the newest version object, only for files with one, or false if Modrinth couldn't be asked.
      */
     public static function latestVersionsFromHashes(array $hashes, array $loaders, array $gameVersions, array $versionTypes=["release", "beta", "alpha"], string $algorithm="sha1"):array|false{
-        $hashes = array_values(array_unique(array_filter($hashes, fn($hash) => is_string($hash) && preg_match('/^[0-9a-f]+$/', $hash) === 1)));
-        if($hashes === []){
-            return [];
-        }
+        $hashes = self::validHashes($hashes);
+        $filters = ['loaders' => array_values($loaders), 'game_versions' => array_values($gameVersions), 'version_types' => array_values($versionTypes)];
         $found = [];
         foreach(array_chunk($hashes, 500) as $chunk){
-            $json = self::apiPost('version_files/update', [
-                'hashes' => $chunk,
-                'algorithm' => $algorithm,
-                'loaders' => array_values($loaders),
-                'game_versions' => array_values($gameVersions),
-                'version_types' => array_values($versionTypes)
-            ]);
-            if(!is_array($json)){
-                return false;
+            $json = self::apiPost('version_files/update', ['hashes' => $chunk, 'algorithm' => $algorithm] + $filters);
+            if(is_array($json)){
+                $found += $json;
+                continue;
             }
-            $found += $json;
+            foreach($chunk as $hash){
+                $response = self::request('version_file/' . $hash . '/update?algorithm=' . rawurlencode($algorithm), $filters);
+                if($response['code'] === 404){
+                    continue;
+                }
+                if($response['code'] !== 200 || !is_array($response['json'])){
+                    return false;
+                }
+                $found[$hash] = $response['json'];
+            }
         }
         return $found;
+    }
+    private static function validHashes(array $hashes):array{
+        return array_values(array_unique(array_filter($hashes, fn($hash) => is_string($hash) && preg_match('/^[0-9a-f]+$/', $hash) === 1)));
     }
     /**
      * Gets several projects at once.
