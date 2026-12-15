@@ -1,4 +1,6 @@
 <?php
+//Your Settings can be read here: settings::read('myArray/settingName') = $settingValue;
+//Your Settings can be saved here: settings::set('myArray/settingName',$settingValue,$overwrite = true/false);
 class modrinth_api{
     //public static function command($line):void{}//Run when base command is class name, $line is anything after base command (string). e.g. > [base command] [$line]
     public static function init():void{
@@ -30,6 +32,121 @@ class modrinth_api{
         }
 
         return $resultJson;
+    }
+    /**
+     * Sends JSON to a path of the Modrinth API (the apiUrl setting) and returns the decoded JSON it answers with.
+     *
+     * @param string $uri The path after the API url, e.g. "version_files".
+     * @param array $body What to send, as JSON.
+     * @return mixed The decoded JSON, or false if the request failed.
+     */
+    public static function apiPost(string $uri, array $body):mixed{
+        $apiUrl = settings::read('apiUrl');
+        if(!is_string($apiUrl) || $apiUrl === ''){
+            mklog(2, "Failed to read apiUrl setting");
+            return false;
+        }
+        $url = rtrim($apiUrl, '/') . '/' . ltrim($uri, '/');
+        $curl = curl_init();
+        curl_setopt_array($curl, [
+            CURLOPT_URL => $url,
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => json_encode($body),
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_FAILONERROR => true,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT => 60,
+            CURLOPT_USERAGENT => method_exists('downloader', 'userAgent') ? downloader::userAgent() : "PHP-CLI modrinth_api"
+        ]);
+        $response = curl_exec($curl);
+        if(!is_string($response)){
+            mklog(2, "Failed to send to " . $url . ": " . curl_error($curl));
+            curl_close($curl);
+            return false;
+        }
+        curl_close($curl);
+        $json = json_decode($response, true);
+        return is_array($json) ? $json : false;
+    }
+    /**
+     * Finds the Modrinth versions files are from, by their hashes, e.g. to find out what a mod added by hand is.
+     *
+     * @param array $hashes The files' hashes.
+     * @param string $algorithm sha1 or sha512.
+     * @return array|false Hash => Modrinth's version object, only for the files that are on Modrinth, or false if Modrinth couldn't be asked.
+     */
+    public static function versionsFromHashes(array $hashes, string $algorithm="sha1"):array|false{
+        $hashes = array_values(array_unique(array_filter($hashes, fn($hash) => is_string($hash) && preg_match('/^[0-9a-f]+$/', $hash) === 1)));
+        if($hashes === []){
+            return [];
+        }
+        $found = [];
+        foreach(array_chunk($hashes, 500) as $chunk){
+            $json = self::apiPost('version_files', ['hashes' => $chunk, 'algorithm' => $algorithm]);
+            if(!is_array($json)){
+                return false;
+            }
+            $found += $json;
+        }
+        return $found;
+    }
+    /**
+     * Finds the newest version of the projects files are from, for a loader and Minecraft version.
+     *
+     * @param array $hashes The files' hashes.
+     * @param array $loaders The loaders the versions must work with, e.g. ["neoforge"].
+     * @param array $gameVersions The Minecraft versions they must work with, e.g. ["1.21.1"].
+     * @param array $versionTypes Which kinds of versions to look at: release, beta and/or alpha.
+     * @param string $algorithm sha1 or sha512.
+     * @return array|false Hash => the newest version object, only for files with one, or false if Modrinth couldn't be asked.
+     */
+    public static function latestVersionsFromHashes(array $hashes, array $loaders, array $gameVersions, array $versionTypes=["release", "beta", "alpha"], string $algorithm="sha1"):array|false{
+        $hashes = array_values(array_unique(array_filter($hashes, fn($hash) => is_string($hash) && preg_match('/^[0-9a-f]+$/', $hash) === 1)));
+        if($hashes === []){
+            return [];
+        }
+        $found = [];
+        foreach(array_chunk($hashes, 500) as $chunk){
+            $json = self::apiPost('version_files/update', [
+                'hashes' => $chunk,
+                'algorithm' => $algorithm,
+                'loaders' => array_values($loaders),
+                'game_versions' => array_values($gameVersions),
+                'version_types' => array_values($versionTypes)
+            ]);
+            if(!is_array($json)){
+                return false;
+            }
+            $found += $json;
+        }
+        return $found;
+    }
+    /**
+     * Gets several projects at once.
+     *
+     * @param array $ids Project ids or slugs.
+     * @return array|false Project id => Modrinth's project object (title, slug, icon_url...), or false if Modrinth couldn't be asked.
+     */
+    public static function getProjects(array $ids):array|false{
+        $ids = array_values(array_unique(array_filter($ids, fn($id) => self::isValidId($id) || (is_string($id) && preg_match('/^[A-Za-z0-9_.-]+$/', $id) === 1))));
+        if($ids === []){
+            return [];
+        }
+        $projects = [];
+        foreach(array_chunk($ids, 100) as $chunk){
+            $json = self::apiLoad('projects?ids=' . rawurlencode(json_encode($chunk)));
+            if(!is_array($json) || !array_is_list($json)){
+                return false;
+            }
+            foreach($json as $project){
+                if(is_array($project) && is_string($project['id'] ?? null)){
+                    $projects[$project['id']] = $project;
+                }
+            }
+        }
+        return $projects;
     }
     /**
      * Searches Modrinth for projects.
