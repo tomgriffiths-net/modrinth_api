@@ -122,14 +122,18 @@ class modrinth_api{
      *
      * @param array $hashes The files' hashes.
      * @param array $loaders The loaders the versions must work with, e.g. ["neoforge"].
-     * @param array $gameVersions The Minecraft versions they must work with, e.g. ["1.21.1"].
+     * @param array $gameVersions The Minecraft versions they must work with, e.g. ["1.21.1"], or [] for any.
      * @param array $versionTypes Which kinds of versions to look at: release, beta and/or alpha.
      * @param string $algorithm sha1 or sha512.
      * @return array|false Hash => the newest version object, only for files with one, or false if Modrinth couldn't be asked.
      */
     public static function latestVersionsFromHashes(array $hashes, array $loaders, array $gameVersions, array $versionTypes=["release", "beta", "alpha"], string $algorithm="sha1"):array|false{
         $hashes = self::validHashes($hashes);
-        $filters = ['loaders' => array_values($loaders), 'game_versions' => array_values($gameVersions), 'version_types' => array_values($versionTypes)];
+        // No Minecraft versions means any.
+        $filters = ['loaders' => array_values($loaders), 'version_types' => array_values($versionTypes)];
+        if($gameVersions !== []){
+            $filters['game_versions'] = array_values($gameVersions);
+        }
         $found = [];
         foreach(array_chunk($hashes, 500) as $chunk){
             $json = self::apiPost('version_files/update', ['hashes' => $chunk, 'algorithm' => $algorithm] + $filters);
@@ -183,20 +187,22 @@ class modrinth_api{
      *
      * @param string $query The text to search for, can be empty.
      * @param string|bool $catagory A category to filter by (e.g. "neoforge" or "optimization"), or false for any.
-     * @param string $mcVersion The Minecraft version the project must support, e.g. "1.21.1".
+     * @param string|bool $mcVersion The Minecraft version the project must support, e.g. "1.21.1", or false for any (e.g. for Velocity plugins).
      * @param string $type The project type, e.g. "mod", "plugin", "datapack", "resourcepack".
      * @param bool $serverSide Only return projects that can run on a server.
      * @param int $limit The most results to return, 1 to 100.
      * @param int $offset How many results to skip, for getting later pages.
      * @return array|false ['results' => [...], 'total' => int] or false on failure.
      */
-    public static function search(string $query, string|bool $catagory, string $mcVersion, string $type, bool $serverSide, int $limit=20, int $offset=0):array|false{
+    public static function search(string $query, string|bool $catagory, string|bool $mcVersion, string $type, bool $serverSide, int $limit=20, int $offset=0):array|false{
         // Each inner array is OR'd together, the outer array is AND'd.
         $facets = [];
         if(is_string($catagory) && $catagory !== ''){
             $facets[] = ['categories:' . $catagory];
         }
-        $facets[] = ['versions:' . $mcVersion];
+        if(is_string($mcVersion) && $mcVersion !== ''){
+            $facets[] = ['versions:' . $mcVersion];
+        }
         $facets[] = ['project_type:' . $type];
         if($serverSide){
             $facets[] = ['server_side!=unsupported'];
@@ -436,14 +442,16 @@ class modrinth_api{
             }
         }
 
-        $type = self::projectType($versionId);
-        if($type === null){
+        $types = self::projectTypes($versionId);
+        if($types === null){
             return false;
         }
 
         $return[] = array(
             'file' => $primaryFile,
-            'type' => $type,
+            'type' => $types[0],
+            'types' => $types, // All of them, e.g. ["mod", "plugin"] for a version that is both
+
             'url' => $file['url'],
             'projectId' => $projectId,
             'versionId' => $versionId
@@ -529,7 +537,7 @@ class modrinth_api{
      * Gets a version's project type, e.g. "mod", "plugin" or "datapack", from version 3 of the API,
      * which tells plugins apart from mods where version 2 does not.
      */
-    private static function projectType(string $versionId):?string{
+    private static function projectTypes(string $versionId):?array{
         $apiUrl = settings::read('apiUrl');
         if(!is_string($apiUrl) || preg_match('#/v2/?$#', $apiUrl) !== 1){
             mklog(2, "Cannot work out the version 3 API url from the apiUrl setting");
@@ -537,12 +545,12 @@ class modrinth_api{
         }
 
         $json = json::readFile(preg_replace('#/v2/?$#', '/v3', $apiUrl) . '/version/' . $versionId);
-        $type = $json['project_types'][0] ?? null;
-        if(!is_string($type)){
+        $types = is_array($json['project_types'] ?? null) ? array_values(array_filter($json['project_types'], 'is_string')) : [];
+        if($types === []){
             mklog(2, "Failed to get the project type of version $versionId");
             return null;
         }
-        return $type;
+        return $types;
     }
     /**
      * Modrinth IDs are base62, e.g. "AANobbMI". Checking them keeps them safe to use in URLs and file names.

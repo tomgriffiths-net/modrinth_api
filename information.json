@@ -1,6 +1,6 @@
 {
     "id": "modrinth_api",
-    "version": "1.4.1",
+    "version": "1.4.2",
     "author": "tom",
     "name": "Modrinth downloads API",
     "dependencies": [],
@@ -8,5 +8,5 @@
     "minPhpVersion": "8.3.0",
     "operatingSystems": [],
     "architectures": [],
-    "description": "Removed extra curl close"
+    "description": "Allow listing versions that do not match a minecraft version."
 }
